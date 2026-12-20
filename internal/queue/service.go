@@ -297,7 +297,7 @@ func (s *Service) Resume(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	if IsWebshareJob(job.Site, job.URL) {
+	if IsRestartOnlyJob(job.Site, job.URL) {
 		if job.EngineGID.Valid && s.downloader != nil {
 			if err := s.removeEngineTask(ctx, job.EngineGID.String); err != nil {
 				return err

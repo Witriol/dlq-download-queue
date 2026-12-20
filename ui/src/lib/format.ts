@@ -32,8 +32,24 @@ export function humanDuration(seconds: number): string {
   return `${sec}s`;
 }
 
+function urlLastSegment(url: string): string {
+  try {
+    const segments = new URL(url).pathname.split('/').filter(Boolean);
+    let last = segments[segments.length - 1] ?? '';
+    try {
+      last = decodeURIComponent(last);
+    } catch {
+      // keep the raw segment
+    }
+    // Only a file-like segment; MEGA ids or "/download" say nothing.
+    return last.includes('.') ? last : '';
+  } catch {
+    return '';
+  }
+}
+
 export function fileName(job: JobView): string {
-  const name = job.filename || job.name || shortURL(job.url);
+  const name = job.filename || job.name || urlLastSegment(job.url) || shortURL(job.url);
   if (!name) {
     return '—';
   }

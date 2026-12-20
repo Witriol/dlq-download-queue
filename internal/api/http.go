@@ -248,7 +248,7 @@ func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
 		}
 		isWebshare := false
 		if job, err := s.Queue.GetJob(r.Context(), id); err == nil && job != nil {
-			isWebshare = queue.IsWebshareJob(job.Site, job.URL)
+			isWebshare = queue.IsRestartOnlyJob(job.Site, job.URL)
 		}
 		if err := s.Queue.Pause(r.Context(), id); err != nil {
 			writeQueueErr(w, err)

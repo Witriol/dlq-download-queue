@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -459,5 +460,25 @@ func TestAddWriteBitsKeepsSetgid(t *testing.T) {
 	want := 0o775 | os.ModeSetgid
 	if got := info.Mode() & (os.ModePerm | os.ModeSetgid); got != want {
 		t.Fatalf("mode %v, want %v", got, want)
+	}
+}
+
+func TestArchiveFailureSummary(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"password prompt", errors.New("archive decrypt command failed: 7-Zip 25.01\nType = zip\n\nEnter password (will not be echoed):\n\nBreak signaled"), "wrong or missing archive password"},
+		{"wrong password", errors.New("archive decrypt command failed: ERROR: Data Error in encrypted file. Wrong password? : a.mkv"), "wrong or missing archive password"},
+		{"not archive", errors.New("archive decrypt command failed: Open ERROR: Cannot open the file as [zip] archive\n\nERRORS:\nIs not archive"), "not an archive"},
+		{"damaged", errors.New("archive decrypt command failed: ERROR: CRC Failed : a.mkv"), "archive is damaged"},
+		{"short validation error", errors.New("archive has header encryption, a password is required"), "archive has header encryption, a password is required"},
+		{"unknown tool output", errors.New("archive decrypt command failed: 7-Zip 25.01\nsomething odd\nmore"), "archive extraction failed"},
+	}
+	for _, c := range cases {
+		if got := archiveFailureSummary(c.err); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
 	}
 }

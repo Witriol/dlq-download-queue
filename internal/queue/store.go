@@ -62,6 +62,7 @@ func NewStore(db *sql.DB) *Store {
 }
 
 func (s *Store) CreateJob(ctx context.Context, j *Job) (int64, error) {
+	j.Site = siteForNewJob(j)
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO jobs (url, site, out_dir, name, archive_password, source_key, status, created_at, updated_at, status_changed_at, max_attempts)
@@ -77,6 +78,21 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	return id, nil
 }
 
+// exclusiveSites run one job at a time: the free tier allows a single
+// download per IP.
+var exclusiveSites = []string{"fastshare"}
+
+// siteForNewJob stores "fastshare" for an empty-site Fastshare URL so the
+// claim gate sees it.
+func siteForNewJob(j *Job) string {
+	// Lowercase: the claim gate compares sites exactly.
+	site := strings.ToLower(strings.TrimSpace(j.Site))
+	if site == "" && IsFastshareJob("", j.URL) {
+		return "fastshare"
+	}
+	return site
+}
+
 // CreateJobWithSourceKey creates a job once for a durable source key. It
 // returns an existing job on a retry, preventing duplicate queue entries when
 // a caller crashes after creating a job but before recording its association.
@@ -85,6 +101,7 @@ func (s *Store) CreateJobWithSourceKey(ctx context.Context, j *Job, sourceKey st
 	if sourceKey == "" {
 		return 0, false, errors.New("source key is required")
 	}
+	j.Site = siteForNewJob(j)
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO jobs (url, site, out_dir, name, archive_password, source_key, status, created_at, updated_at, status_changed_at, max_attempts)
@@ -271,6 +288,14 @@ ORDER BY next_retry_at ASC`
 // ClaimNextQueued finds a queued job ready to run and marks it as resolving.
 func (s *Store) ClaimNextQueued(ctx context.Context) (*Job, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
+	// An exclusive-site job waits while a sibling is active or an older
+	// sibling is still queued (even if deferred): keeps FIFO order.
+	exclusivePlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(exclusiveSites)), ",")
+	claimArgs := []any{StatusQueued, now}
+	for _, site := range exclusiveSites {
+		claimArgs = append(claimArgs, site)
+	}
+	claimArgs = append(claimArgs, StatusResolving, StatusDownloading, StatusQueued)
 	for {
 		// Use a transaction for a simple claim.
 		tx, err := s.db.BeginTx(ctx, nil)
@@ -282,9 +307,13 @@ SELECT id, url, site, out_dir, name, archive_password, resolved_url, filename, s
        download_speed, eta_seconds, engine, engine_gid, attempts, max_attempts, source_key, next_retry_at, created_at, updated_at, status_changed_at, started_at, completed_at, deleted_at
 FROM jobs
 WHERE status = ? AND deleted_at IS NULL AND (next_retry_at IS NULL OR next_retry_at <= ?)
+  AND (site IS NULL OR site NOT IN (`+exclusivePlaceholders+`) OR NOT EXISTS (
+    SELECT 1 FROM jobs o
+    WHERE o.site = jobs.site AND o.id <> jobs.id AND o.deleted_at IS NULL
+      AND (o.status IN (?, ?) OR (o.status = ? AND o.id < jobs.id))))
 ORDER BY id ASC
 LIMIT 1
-`, StatusQueued, now)
+`, claimArgs...)
 		var j Job
 		if err := row.Scan(
 			&j.ID, &j.URL, &j.Site, &j.OutDir, &j.Name, &j.ArchivePassword, &j.ResolvedURL, &j.Filename, &j.SizeBytes, &j.BytesDone,
@@ -332,9 +361,39 @@ UPDATE jobs SET resolved_url = ?, filename = ?, size_bytes = ?, updated_at = ? W
 func (s *Store) MarkDownloading(ctx context.Context, id int64, engine, gid string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := s.db.ExecContext(ctx, `
-UPDATE jobs SET status = ?, engine = ?, engine_gid = ?, updated_at = ? WHERE id = ?
+UPDATE jobs SET status = ?, engine = ?, engine_gid = ?, error = NULL, error_code = NULL, updated_at = ? WHERE id = ?
 `, StatusDownloading, engine, gid, now, id)
 	return err
+}
+
+// RequeueOrphanedResolving returns jobs left in resolving by a restart to
+// the queue without using an attempt.
+func (s *Store) RequeueOrphanedResolving(ctx context.Context) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET status = ?, started_at = NULL, updated_at = ? WHERE status = ? AND deleted_at IS NULL
+`, StatusQueued, now, StatusResolving)
+	return err
+}
+
+// DeferResolving puts a resolving job back to queued until a later time without
+// consuming an attempt. It reports false when the job left resolving meanwhile
+// (e.g. paused or removed), in which case nothing is changed.
+func (s *Store) DeferResolving(ctx context.Context, id int64, code, msg string, until time.Time) (bool, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, `
+UPDATE jobs
+SET status = ?, next_retry_at = ?, started_at = NULL, error = ?, error_code = ?, updated_at = ?
+WHERE id = ? AND status = ?
+`, StatusQueued, until.UTC().Format(time.RFC3339), msg, code, now, id, StatusResolving)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
 }
 
 func (s *Store) MarkPaused(ctx context.Context, id int64) error {
@@ -358,6 +417,15 @@ func (s *Store) UpdateProgress(ctx context.Context, id int64, bytesDone int64, s
 	_, err := s.db.ExecContext(ctx, `
 UPDATE jobs SET bytes_done = ?, status = ?, download_speed = ?, eta_seconds = ?, updated_at = ? WHERE id = ?
 `, bytesDone, status, speed, etaSeconds, now, id)
+	return err
+}
+
+// FillUnknownSize records the engine's total length for jobs whose resolver
+// could not tell the size (stored as NULL or 0). A known size is kept.
+func (s *Store) FillUnknownSize(ctx context.Context, id int64, sizeBytes int64) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET size_bytes = ? WHERE id = ? AND (size_bytes IS NULL OR size_bytes <= 0)
+`, sizeBytes, id)
 	return err
 }
 

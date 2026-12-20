@@ -18,17 +18,23 @@ export function parseUrls(text: string): string[] {
   return out;
 }
 
+function isFastshareHost(host: string): boolean {
+  return ['fastshare.cloud', 'fastshare.cz'].some((d) => host === d || host.endsWith(`.${d}`));
+}
+
 export function detectSite(url: string): string {
   if (!url) return '';
   try {
     const host = new URL(url).hostname.toLowerCase();
     if (host.includes('mega.nz') || host.includes('mega.co.nz')) return 'mega';
     if (host.includes('webshare.cz')) return 'webshare';
+    if (isFastshareHost(host)) return 'fastshare';
     return '';
   } catch {
     const lower = url.toLowerCase();
     if (lower.includes('mega.nz') || lower.includes('mega.co.nz')) return 'mega';
     if (lower.includes('webshare.cz')) return 'webshare';
+    if (lower.includes('fastshare.cloud') || lower.includes('fastshare.cz')) return 'fastshare';
     return '';
   }
 }

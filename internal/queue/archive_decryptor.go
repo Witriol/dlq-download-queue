@@ -72,6 +72,28 @@ func (d *commandArchiveDecryptor) MaybeDecrypt(ctx context.Context, archivePath,
 	return true, fmt.Errorf("archive decrypt command failed: %s", out)
 }
 
+// maxPlainFailureLen bounds an error shown as is: longer or multi-line text is
+// raw tool output, which belongs in the job log, not the job's error.
+const maxPlainFailureLen = 120
+
+// archiveFailureSummary turns a MaybeDecrypt error into a short user-facing
+// message. Markers are 7-Zip 25.01 output; see the note below.
+func archiveFailureSummary(err error) string {
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "enter password"), strings.Contains(lower, "wrong password"):
+		return "wrong or missing archive password"
+	case strings.Contains(lower, "is not archive"), strings.Contains(lower, "can't open as archive"), strings.Contains(lower, "cannot open the file as"):
+		return "not an archive"
+	case strings.Contains(lower, "crc failed"), strings.Contains(lower, "data error"), strings.Contains(lower, "unexpected end of archive"):
+		return "archive is damaged"
+	case !strings.Contains(msg, "\n") && len(msg) <= maxPlainFailureLen:
+		return msg
+	}
+	return "archive extraction failed"
+}
+
 // 7z -bb1 output, verified on 7-Zip 25.01 (Debian bookworm-backports). The
 // Dockerfile installs whatever version backports carries; re-check this when
 // it changes.

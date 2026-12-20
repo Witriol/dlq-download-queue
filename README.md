@@ -29,7 +29,7 @@ Minimal headless download-queue daemon + CLI inspired by JDownloader, designed f
 - Aria2-powered downloads with progress, speed, and ETA reporting
 - Optional automatic archive decrypt/extract after download completion
 - Optional Telegram notifications for finished and failed jobs
-- Pluggable URL resolvers (Webshare anonymous mode, HTTP/HTTPS passthrough)
+- Pluggable URL resolvers (Webshare anonymous mode, Fastshare free tier, HTTP/HTTPS passthrough)
 - CLI for scripting and automation (`dlq add`, `dlq status --watch`, ...)
 - Optional SvelteKit web UI with batch add, folder browser, and live dashboard
 - Docker-first: runs as two containers (API + UI), supports `PUID`/`PGID`
@@ -115,7 +115,7 @@ If you change the port, set `DLQ_HTTP_PORT` to match.
 
 ![CLI status output](docs/cli-01.jpg)
 
-- `dlq add <url> [<url2> ...] --out /data/downloads [--name optional] [--site mega|webshare|http|https] [--archive-password batch-pass]`
+- `dlq add <url> [<url2> ...] --out /data/downloads [--name optional] [--site mega|webshare|fastshare|http|https] [--archive-password batch-pass]`
 - `dlq add --file urls.txt --out /data/downloads`
 - `dlq add --stdin --out /data/downloads`
 - `dlq status` (summary + table)
@@ -234,6 +234,7 @@ DLQ is designed for **trusted networks** (home LAN, Docker internal networking).
 ## Notes
 
 - Webshare resolver uses the public API in anonymous mode when possible and forces single-connection downloads for reliability. Series search generally requires a valid WST supplied through the environment.
+- Fastshare resolver uses the anonymous free tier: one file at a time per IP, no resume. Fastshare jobs run one at a time in queue order; the head job rechecks a busy slot every minute without using attempts; peak hours wait 15 min.
 - MEGA resolver supports public file links (`mega.nz/file/...`) by resolving temporary download URLs and decrypting MEGA file payloads after download.
 - Auto decrypt/extract runs after successful download for archive extensions (`.zip`, `.rar`, `.7z`, `.tar*`, `.gz`, `.bz2`, `.xz`) when `auto_decrypt=true` in settings.
 - Pass `--archive-password` in `dlq add` (or `archive_password` in API/UI) for password-protected archives in that add batch.

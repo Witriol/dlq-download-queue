@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -2149,4 +2150,158 @@ func eventsContain(events []string, contains string) bool {
 		}
 	}
 	return false
+}
+
+type errResolver struct{ err error }
+
+func (r *errResolver) CanHandle(rawURL string) bool { return true }
+func (r *errResolver) Resolve(ctx context.Context, rawURL string) (*resolver.ResolvedTarget, error) {
+	return nil, r.err
+}
+
+func TestRunnerDefersSlotBusyWithoutUsingAttempts(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	id, err := store.CreateJob(ctx, &Job{URL: "https://example.com/file", OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	runner := &Runner{
+		Store:       store,
+		Resolvers:   resolver.NewRegistry(&errResolver{err: resolver.ErrSlotBusy}),
+		Downloader:  &fakeDownloader{},
+		Concurrency: 1,
+	}
+
+	for i := 0; i < 2; i++ {
+		runner.tick(ctx)
+
+		job, err := store.GetJob(ctx, id)
+		if err != nil {
+			t.Fatalf("get job: %v", err)
+		}
+		if job.Status != StatusQueued {
+			t.Fatalf("round %d: expected queued, got %s", i, job.Status)
+		}
+		if job.Attempts != 0 {
+			t.Fatalf("round %d: attempts consumed: %d", i, job.Attempts)
+		}
+		if job.ErrorCode.String != "slot_busy" {
+			t.Fatalf("round %d: error code %q", i, job.ErrorCode.String)
+		}
+		next, err := time.Parse(time.RFC3339, job.NextRetryAt.String)
+		if err != nil || !next.After(time.Now().Add(slotBusyDelay-30*time.Second)) {
+			t.Fatalf("round %d: next_retry_at not deferred: %q (%v)", i, job.NextRetryAt.String, err)
+		}
+		if _, err := store.ClaimNextQueued(ctx); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("round %d: deferred job claimable, err=%v", i, err)
+		}
+
+		// Make it due again so the second round resolves once more.
+		past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+		if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET next_retry_at = ? WHERE id = ?`, past, id); err != nil {
+			t.Fatalf("rewind: %v", err)
+		}
+	}
+
+	events, err := store.ListEvents(ctx, id, 50)
+	if err != nil {
+		t.Fatalf("events: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event after two deferrals, got %d: %v", len(events), events)
+	}
+}
+
+func TestRunnerDefersWebshareTooManyDownloads(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	id, err := store.CreateJob(ctx, &Job{URL: "https://example.com/file", OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	runner := &Runner{
+		Store:       store,
+		Resolvers:   resolver.NewRegistry(&errResolver{err: resolver.ErrTooManyDownloads}),
+		Downloader:  &fakeDownloader{},
+		Concurrency: 1,
+	}
+
+	runner.tick(ctx)
+
+	job, err := store.GetJob(ctx, id)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	if job.Status != StatusQueued || job.Attempts != 0 || job.ErrorCode.String != "slot_busy" {
+		t.Fatalf("unexpected job: status=%s attempts=%d code=%q", job.Status, job.Attempts, job.ErrorCode.String)
+	}
+	// Webshare jobs are not serialized, so each polls on its own: slower.
+	retryAt, err := time.Parse(time.RFC3339, job.NextRetryAt.String)
+	if err != nil {
+		t.Fatalf("parse next_retry_at %q: %v", job.NextRetryAt.String, err)
+	}
+	if wait := time.Until(retryAt); wait < tooManyDownloadsDelay-30*time.Second {
+		t.Fatalf("next retry in %s, want about %s", wait, tooManyDownloadsDelay)
+	}
+}
+
+func TestRunnerDefersFreeTierClosed(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	id, err := store.CreateJob(ctx, &Job{URL: "https://example.com/file", OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	runner := &Runner{
+		Store:       store,
+		Resolvers:   resolver.NewRegistry(&errResolver{err: resolver.ErrFreeTierClosed}),
+		Downloader:  &fakeDownloader{},
+		Concurrency: 1,
+	}
+
+	runner.tick(ctx)
+
+	job, err := store.GetJob(ctx, id)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	if job.Status != StatusQueued || job.Attempts != 0 || job.ErrorCode.String != "free_tier_closed" {
+		t.Fatalf("unexpected job: status=%s attempts=%d code=%q", job.Status, job.Attempts, job.ErrorCode.String)
+	}
+	next, err := time.Parse(time.RFC3339, job.NextRetryAt.String)
+	if err != nil || !next.After(time.Now().Add(freeTierClosedDelay-time.Minute)) {
+		t.Fatalf("next_retry_at not deferred: %q (%v)", job.NextRetryAt.String, err)
+	}
+}
+
+func TestRunnerClearsDeferralErrorWhenDownloadStarts(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	id, err := store.CreateJob(ctx, &Job{URL: "https://example.com/file", OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := store.ClaimNextQueued(ctx); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if ok, err := store.DeferResolving(ctx, id, "slot_busy", "busy", time.Now().Add(-time.Minute)); err != nil || !ok {
+		t.Fatalf("defer: ok=%v err=%v", ok, err)
+	}
+	runner := &Runner{
+		Store:       store,
+		Resolvers:   resolver.NewRegistry(&fakeResolver{}),
+		Downloader:  &fakeDownloader{},
+		Concurrency: 1,
+	}
+
+	runner.tick(ctx)
+
+	job, err := store.GetJob(ctx, id)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	if job.Status != StatusDownloading || job.Error.Valid || job.ErrorCode.Valid {
+		t.Fatalf("expected clean downloading job, got status=%s error=%v code=%v", job.Status, job.Error, job.ErrorCode)
+	}
 }

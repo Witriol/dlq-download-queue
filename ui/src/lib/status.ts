@@ -4,16 +4,29 @@ import type { JobView } from './types';
 type SiteURL = Pick<JobView, 'site' | 'url'>;
 type StatusSiteURL = Pick<JobView, 'status' | 'site' | 'url'>;
 
-export function isWebshareJob(job: SiteURL): boolean {
+// Hosts that ignore Range: pause = stop, resume = requeue.
+export function isRestartOnlyJob(job: SiteURL): boolean {
+  const restartOnly = ['webshare', 'fastshare'];
   const site = (job.site || '').trim().toLowerCase();
-  if (site === 'webshare') {
-    return true;
+  return restartOnly.includes(site) || restartOnly.includes(detectSite(job.url || ''));
+}
+
+const waitingReasons: Record<string, string> = {
+  slot_busy: 'slot busy',
+  free_tier_closed: 'peak hours',
+};
+
+// A queued job deferred by its host (not a failure): short reason shown under
+// the status instead of an error row.
+export function waitingReason(job: Pick<JobView, 'status' | 'error_code'>): string {
+  if (job.status !== 'queued' && job.status !== 'resolving') {
+    return '';
   }
-  return detectSite(job.url || '') === 'webshare';
+  return waitingReasons[job.error_code || ''] || '';
 }
 
 export function displayStatus(job: StatusSiteURL): string {
-  if (job.status === 'paused' && isWebshareJob(job)) {
+  if (job.status === 'paused' && isRestartOnlyJob(job)) {
     return 'stopped';
   }
   return job.status.replace(/_/g, ' ');

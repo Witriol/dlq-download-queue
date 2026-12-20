@@ -12,6 +12,8 @@ var (
 	ErrCaptchaNeeded  = errors.New("captcha_needed")
 	ErrTemporarilyOff = errors.New("temporarily_unavailable")
 	ErrUnknownSite    = errors.New("unknown_site")
+	ErrSlotBusy       = errors.New("slot_busy")        // free slot taken; retry in minutes
+	ErrFreeTierClosed = errors.New("free_tier_closed") // free downloads paused (peak hours)
 )
 
 type ResolvedTarget struct {

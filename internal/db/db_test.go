@@ -102,3 +102,41 @@ func assertNoReleaseDelayColumn(t *testing.T, conn *sql.DB) {
 		t.Fatal("series_watches.release_delay_seconds was not dropped")
 	}
 }
+
+func TestOpenBackfillsFastshareSite(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fs.db")
+	conn, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{"https://fastshare.cloud/1/a.zip", "https://www.fastshare.cz/2/b.zip", "https://example.com/fastshare.cloud/3"} {
+		if _, err := conn.Exec(`INSERT INTO jobs (url, out_dir, status, created_at, updated_at, status_changed_at, max_attempts) VALUES (?, '/d', 'queued', 'x', 'x', 'x', 3)`, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err = Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rows, err := conn.Query(`SELECT COALESCE(site, '') FROM jobs ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, s)
+	}
+	if strings.Join(got, ",") != "fastshare,fastshare," {
+		t.Fatalf("sites = %v", got)
+	}
+}

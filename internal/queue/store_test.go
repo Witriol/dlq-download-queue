@@ -2,6 +2,8 @@ package queue
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -421,5 +423,197 @@ func TestClearAllDoesNotReuseJobIDs(t *testing.T) {
 	}
 	if secondID <= firstID {
 		t.Fatalf("job id reused after purge: first=%d second=%d", firstID, secondID)
+	}
+}
+
+func TestStoreDeferResolvingSkipsJobsNoLongerResolving(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	id, err := store.CreateJob(ctx, &Job{URL: "https://example.com/file", OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := store.ClaimNextQueued(ctx); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := store.MarkPaused(ctx, id); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+
+	changed, err := store.DeferResolving(ctx, id, "slot_busy", "busy", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("defer: %v", err)
+	}
+	if changed {
+		t.Fatalf("expected no change for paused job")
+	}
+	job, err := store.GetJob(ctx, id)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	if job.Status != StatusPaused || job.ErrorCode.Valid {
+		t.Fatalf("paused job overwritten: status=%s code=%v", job.Status, job.ErrorCode)
+	}
+}
+
+func TestStoreFillUnknownSize(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	unknown, err := store.CreateJob(ctx, &Job{URL: "https://example.com/a", OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	known, err := store.CreateJob(ctx, &Job{URL: "https://example.com/b", OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if err := store.UpdateResolving(ctx, unknown, "https://resolved/a", "a", 0); err != nil {
+		t.Fatalf("update resolving: %v", err)
+	}
+	if err := store.UpdateResolving(ctx, known, "https://resolved/b", "b", 500); err != nil {
+		t.Fatalf("update resolving: %v", err)
+	}
+
+	for _, id := range []int64{unknown, known} {
+		if err := store.FillUnknownSize(ctx, id, 900); err != nil {
+			t.Fatalf("fill size: %v", err)
+		}
+	}
+
+	for id, want := range map[int64]int64{unknown: 900, known: 500} {
+		job, err := store.GetJob(ctx, id)
+		if err != nil {
+			t.Fatalf("get job: %v", err)
+		}
+		if !job.SizeBytes.Valid || job.SizeBytes.Int64 != want {
+			t.Fatalf("job %d size = %v, want %d", id, job.SizeBytes, want)
+		}
+	}
+}
+
+func createFastshareJob(t *testing.T, store *Store, path string) int64 {
+	t.Helper()
+	id, err := store.CreateJob(context.Background(), &Job{URL: "https://fastshare.cloud/" + path, OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	return id
+}
+
+func TestCreateJobStoresFastshareSite(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	id := createFastshareJob(t, store, "1/a.zip")
+	keyed, _, err := store.CreateJobWithSourceKey(ctx, &Job{URL: "https://fastshare.cz/2/b.zip", OutDir: "/data", MaxAttempts: 3}, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, jid := range []int64{id, keyed} {
+		job, err := store.GetJob(ctx, jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Site != "fastshare" {
+			t.Fatalf("job %d site = %q", jid, job.Site)
+		}
+	}
+}
+
+func TestClaimFastshareOneAtATime(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	createFastshareJob(t, store, "1/a.zip")
+	createFastshareJob(t, store, "2/b.zip")
+
+	first, err := store.ClaimNextQueued(ctx)
+	if err != nil {
+		t.Fatalf("claim first: %v", err)
+	}
+	if _, err := store.ClaimNextQueued(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("second claimed while first resolving: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET status = ? WHERE id = ?`, StatusDownloading, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimNextQueued(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("second claimed while first downloading: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET status = ? WHERE id = ?`, StatusCompleted, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimNextQueued(ctx); err != nil {
+		t.Fatalf("second not claimed after first completed: %v", err)
+	}
+}
+
+func TestClaimFastshareKeepsFIFOWhenHeadDeferred(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	head := createFastshareJob(t, store, "1/a.zip")
+	createFastshareJob(t, store, "2/b.zip")
+	other, err := store.CreateJob(ctx, &Job{URL: "https://example.com/f", OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET next_retry_at = ? WHERE id = ?`, future, head); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.ClaimNextQueued(ctx)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if got.ID != other {
+		t.Fatalf("claimed %d, want non-fastshare job %d", got.ID, other)
+	}
+	if _, err := store.ClaimNextQueued(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("newer fastshare job jumped the deferred head: %v", err)
+	}
+}
+
+func TestCreateJobNormalizesSite(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	id, err := store.CreateJob(ctx, &Job{URL: "https://fastshare.cloud/1/a.zip", Site: " Fastshare ", OutDir: "/data", MaxAttempts: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.GetJob(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Site != "fastshare" {
+		t.Fatalf("site = %q, want fastshare", job.Site)
+	}
+}
+
+func TestRequeueOrphanedResolving(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	createFastshareJob(t, store, "1/a.zip")
+	waiting := createFastshareJob(t, store, "2/b.zip")
+	orphan, err := store.ClaimNextQueued(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.RequeueOrphanedResolving(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	job, err := store.GetJob(ctx, orphan.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != StatusQueued || job.Attempts != 0 {
+		t.Fatalf("orphan status=%s attempts=%d, want queued 0", job.Status, job.Attempts)
+	}
+	next, err := store.ClaimNextQueued(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.ID != orphan.ID || next.ID == waiting {
+		t.Fatalf("claimed %d, want orphan %d first", next.ID, orphan.ID)
 	}
 }

@@ -18,6 +18,12 @@ import (
 	"github.com/Witriol/dlq-download-queue/internal/resolver"
 )
 
+const (
+	slotBusyDelay         = time.Minute
+	freeTierClosedDelay   = 15 * time.Minute
+	tooManyDownloadsDelay = 10 * time.Minute
+)
+
 type Runner struct {
 	Store              *Store
 	Resolvers          *resolver.Registry
@@ -69,6 +75,11 @@ func (r *Runner) Start(ctx context.Context) {
 	if r.PollEvery <= 0 {
 		r.PollEvery = 2 * time.Second
 	}
+	// Single process: a job still resolving at startup was cut off by a
+	// restart, and it would block its exclusive site's queue.
+	if err := r.Store.RequeueOrphanedResolving(ctx); err != nil {
+		log.Printf("runner requeue orphaned resolving error: %v", err)
+	}
 	ticker := time.NewTicker(r.PollEvery)
 	defer ticker.Stop()
 	for {
@@ -117,6 +128,9 @@ func (r *Runner) resolveAndStart(ctx context.Context, job *Job) error {
 	}
 	res, err := r.Resolvers.ResolveWithSite(ctx, job.Site, job.URL)
 	if err != nil {
+		if delay, code, msg, ok := deferralFor(err); ok {
+			return r.deferJob(ctx, job, code, msg, delay)
+		}
 		code, msg, retryAt := mapResolverError(err)
 		_ = r.Store.AddEvent(ctx, job.ID, "error", msg)
 		return r.markFailed(ctx, job.ID, code, msg, retryAt)
@@ -172,6 +186,35 @@ func (r *Runner) resolveAndStart(ctx context.Context, job *Job) error {
 	}
 	_ = r.Store.AddEvent(ctx, job.ID, "info", "download started")
 	return r.Store.MarkDownloading(ctx, job.ID, "aria2", gid)
+}
+
+// deferralFor reports resolver errors that mean "try later" rather than failure.
+func deferralFor(err error) (delay time.Duration, code, msg string, ok bool) {
+	switch {
+	case errors.Is(err, resolver.ErrSlotBusy):
+		return slotBusyDelay, "slot_busy", "free download slot busy", true
+	case errors.Is(err, resolver.ErrTooManyDownloads):
+		// Webshare jobs are not serialized, so each one polls on its own.
+		return tooManyDownloadsDelay, "slot_busy", "too many running downloads", true
+	case errors.Is(err, resolver.ErrFreeTierClosed):
+		return freeTierClosedDelay, "free_tier_closed", "free downloads paused (peak hours)", true
+	}
+	return 0, "", "", false
+}
+
+func (r *Runner) deferJob(ctx context.Context, job *Job, code, msg string, delay time.Duration) error {
+	changed, err := r.Store.DeferResolving(ctx, job.ID, code, msg, time.Now().UTC().Add(delay))
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	// One event per state change, not per retry, so long waits stay readable.
+	if job.ErrorCode.String != code {
+		_ = r.Store.AddEvent(ctx, job.ID, "info", msg)
+	}
+	return nil
 }
 
 func (r *Runner) prepareOutputForStart(ctx context.Context, job *Job, outName string, options map[string]string) error {
@@ -277,6 +320,9 @@ func (r *Runner) updateActive(ctx context.Context) error {
 		eta := int64(0)
 		if speed > 0 && totalLen > 0 && bytesDone < totalLen {
 			eta = (totalLen - bytesDone) / speed
+		}
+		if totalLen > 0 && (!job.SizeBytes.Valid || job.SizeBytes.Int64 <= 0) {
+			_ = r.Store.FillUnknownSize(ctx, job.ID, totalLen)
 		}
 		switch st.Status {
 		case "complete":
@@ -425,8 +471,9 @@ func (r *Runner) runDecrypt(ctx context.Context, task decryptTask) {
 			_ = r.Store.AddEvent(ctx, task.jobID, "info", "archive decrypt started: "+filepath.Base(task.archivePath))
 			attempted, err := r.ArchiveDecryptor.MaybeDecrypt(ctx, task.archivePath, task.outDir, task.password)
 			if err != nil {
+				// Full tool output goes to the job log; the job error stays short.
 				_ = r.Store.AddEvent(ctx, task.jobID, "error", "archive decrypt failed: "+err.Error())
-				if markErr := r.markPostprocessFailed(ctx, task.jobID, err.Error(), "archive_decrypt_failed"); markErr != nil {
+				if markErr := r.markPostprocessFailed(ctx, task.jobID, archiveFailureSummary(err), "archive_decrypt_failed"); markErr != nil {
 					log.Printf("runner mark archive decrypt failed error for job %d: %v", task.jobID, markErr)
 				}
 				_ = r.Store.ClearArchivePassword(ctx, task.jobID)

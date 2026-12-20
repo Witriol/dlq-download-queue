@@ -42,14 +42,17 @@ func main() {
 	webshareClient := resolver.NewWebshareClient(resolver.WebshareOptions{})
 	webshareResolver := resolver.NewWebshareResolverWithClient(webshareClient)
 	megaResolver := resolver.NewMegaResolver()
+	fastshareResolver := resolver.NewFastshareResolver()
 	httpResolver := resolver.NewHTTPResolver()
 	resRegistry := resolver.NewRegistry(
 		webshareResolver,
 		megaResolver,
+		fastshareResolver,
 		httpResolver,
 	)
 	resRegistry.RegisterSite("webshare", webshareResolver)
 	resRegistry.RegisterSite("mega", megaResolver)
+	resRegistry.RegisterSite("fastshare", fastshareResolver)
 	resRegistry.RegisterSite("http", httpResolver)
 	resRegistry.RegisterSite("https", httpResolver)
 

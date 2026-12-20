@@ -59,3 +59,32 @@ func TestIsMegaJob(t *testing.T) {
 		}
 	}
 }
+
+func TestIsFastshareJobAndRestartOnly(t *testing.T) {
+	tests := []struct {
+		name      string
+		site      string
+		rawURL    string
+		fastshare bool
+		restart   bool
+	}{
+		{name: "site flag", site: "fastshare", rawURL: "", fastshare: true, restart: true},
+		{name: "cloud host", rawURL: "https://fastshare.cloud/1/a.zip", fastshare: true, restart: true},
+		{name: "cz www", rawURL: "https://www.FastShare.cz/1/a.zip", fastshare: true, restart: true},
+		{name: "lookalike", rawURL: "https://foofastshare.cz/1/a.zip"},
+		{name: "webshare", site: "webshare", restart: true},
+		{name: "http", rawURL: "https://example.com/a"},
+		{name: "empty"},
+	}
+	for _, tt := range tests {
+		if got := IsFastshareJob(tt.site, tt.rawURL); got != tt.fastshare {
+			t.Fatalf("%s: IsFastshareJob=%v want %v", tt.name, got, tt.fastshare)
+		}
+		if got := IsRestartOnlyJob(tt.site, tt.rawURL); got != tt.restart {
+			t.Fatalf("%s: IsRestartOnlyJob=%v want %v", tt.name, got, tt.restart)
+		}
+	}
+	if got := DisplayStatus(StatusPaused, "", "https://fastshare.cloud/1/a.zip"); got != "stopped" {
+		t.Fatalf("expected stopped, got %q", got)
+	}
+}

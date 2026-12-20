@@ -120,7 +120,9 @@
   $: overallEtaSeconds = totalSpeed > 0 && inProgressBytesRemaining > 0
     ? Math.ceil(inProgressBytesRemaining / totalSpeed)
     : 0;
-  $: overallEtaLabel = overallEtaSeconds > 0 ? humanDuration(overallEtaSeconds) : '—';
+  $: overallEtaLabel = overallEtaSeconds > 0
+    ? `${inProgressKnownSizeCount < inProgressJobs.length ? '≥ ' : ''}${humanDuration(overallEtaSeconds)}`
+    : '—';
   $: overallEtaHint = inProgressJobs.length > 0 && inProgressKnownSizeCount < inProgressJobs.length
     ? `${inProgressKnownSizeCount}/${inProgressJobs.length} sized`
     : '';

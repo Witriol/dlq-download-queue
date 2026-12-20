@@ -247,6 +247,11 @@ END`); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	// Idempotent: Fastshare jobs need site set for the one-at-a-time claim.
+	if _, err := db.ExecContext(ctx, `UPDATE jobs SET site = 'fastshare' WHERE (site IS NULL OR site = '') AND (lower(url) LIKE '%://fastshare.cloud/%' OR lower(url) LIKE '%://fastshare.cz/%' OR lower(url) LIKE '%.fastshare.cloud/%' OR lower(url) LIKE '%.fastshare.cz/%')`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 

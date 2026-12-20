@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { fileName, folderPath, formatDateTime, formatETA, formatProgress, formatSpeed, retryIn } from '#lib/format.js';
-  import { displayStatus, displayStatusFilter, isWebshareJob } from '#lib/status.js';
+  import { displayStatus, displayStatusFilter, isRestartOnlyJob, waitingReason } from '#lib/status.js';
 
   export let jobs = [];
   export let loaded = true;
@@ -362,7 +362,7 @@
                 <td class="cell-id" data-label="ID">{job.id}</td>
                 <td class="cell-status" data-label="Status">
                   <span class="status" data-status={job.status}>{displayStatus(job)}</span>
-                  {#if job.status !== 'downloading'}<small class="status-changed-at">{formatDateTime(job.status_changed_at)}</small>{/if}
+                  {#if job.status !== 'downloading'}<small class="status-changed-at">{waitingReason(job) || formatDateTime(job.status_changed_at)}</small>{/if}
                 </td>
                 <td class="cell-name" data-label="Name">{fileName(job)}</td>
                 <td class="cell-progress" data-label="Progress">
@@ -387,7 +387,7 @@
                 <td class="actions-col" data-label="Actions">
                   <div class="actions row-actions">
                     {#if job.status === 'queued' || job.status === 'resolving' || job.status === 'downloading'}
-                      {#if isWebshareJob(job)}
+                      {#if isRestartOnlyJob(job)}
                         <button
                           class="btn icon-btn action-btn action-stop"
                           type="button"
@@ -414,7 +414,7 @@
                       {/if}
                     {/if}
                     {#if job.status === 'paused'}
-                      {#if isWebshareJob(job)}
+                      {#if isRestartOnlyJob(job)}
                         <button
                           class="btn icon-btn action-btn action-retry"
                           type="button"
@@ -481,7 +481,7 @@
                   </div>
                 </td>
               </tr>
-              {#if job.error_code && !inGroup}
+              {#if job.error_code && !inGroup && !waitingReason(job)}
                 <tr class="row-error" data-status={job.status}>
                   <td colspan="9" class="cell-row-error">
                     <span class="error-inline">error: {job.error_code}{retryIn(job.next_retry_at)}{job.error ? ` · ${job.error}` : ''}</span>
