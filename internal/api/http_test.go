@@ -45,6 +45,9 @@ type stubQueue struct {
 	retryGroupErr         error
 	removeGroupErr        error
 	retryGroupCalledWith  string
+	retryGroupPassword    string
+	retryCalledWith       int64
+	retryPassword         string
 	removeGroupCalledWith string
 }
 
@@ -64,12 +67,15 @@ func (q *stubQueue) ListEvents(ctx context.Context, id int64, limit int) ([]stri
 	return nil, nil
 }
 
-func (q *stubQueue) Retry(ctx context.Context, id int64) error {
+func (q *stubQueue) Retry(ctx context.Context, id int64, archivePassword string) error {
+	q.retryCalledWith = id
+	q.retryPassword = archivePassword
 	return nil
 }
 
-func (q *stubQueue) RetryDecryptGroup(ctx context.Context, groupID string) error {
+func (q *stubQueue) RetryDecryptGroup(ctx context.Context, groupID, archivePassword string) error {
 	q.retryGroupCalledWith = groupID
+	q.retryGroupPassword = archivePassword
 	return q.retryGroupErr
 }
 
@@ -303,5 +309,37 @@ func TestHandleHealthz(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("closed db: expected 503, got %d", rec.Code)
+	}
+}
+
+func TestHandleRetryBodyPassword(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		wantCode int
+		wantPW   string
+	}{
+		{"empty body", "", http.StatusOK, ""},
+		{"empty object", "{}", http.StatusOK, ""},
+		{"password", `{"archive_password":"pw1"}`, http.StatusOK, "pw1"},
+		{"bad json", "{", http.StatusBadRequest, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &stubQueue{}
+			srv := &Server{Queue: q}
+			for _, path := range []string{"/jobs/7/retry", "/jobs/groups/ag_x/retry-decrypt"} {
+				q.retryPassword, q.retryGroupPassword = "", ""
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+				if rec.Code != tc.wantCode {
+					t.Fatalf("%s: expected %d, got %d", path, tc.wantCode, rec.Code)
+				}
+				if got := q.retryPassword + q.retryGroupPassword; got != tc.wantPW {
+					t.Fatalf("%s: unexpected password %q", path, got)
+				}
+			}
+		})
 	}
 }

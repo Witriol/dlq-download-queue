@@ -12,7 +12,8 @@ export function isRestartOnlyJob(job: SiteURL): boolean {
 }
 
 const waitingReasons: Record<string, string> = {
-  slot_busy: 'slot busy',
+  slot_busy: 'waiting for host slot',
+  too_many_downloads: 'account limit',
   free_tier_closed: 'peak hours',
 };
 

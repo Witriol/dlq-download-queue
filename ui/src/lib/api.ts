@@ -88,21 +88,21 @@ export async function addJobsBatch(
   return results;
 }
 
-export async function postAction(id: string | number, action: 'retry' | 'remove' | 'pause' | 'resume'):
+export async function postAction(id: string | number, action: 'retry' | 'remove' | 'pause' | 'resume', body?: { archive_password?: string }):
   Promise<{ status: string }> {
   return requestJson<{ status: string }>(`/api/jobs/${id}/${action}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: '{}'
+    body: JSON.stringify(body ?? {})
   });
 }
 
-export async function postGroupAction(groupId: string, action: 'retry-decrypt' | 'remove'):
+export async function postGroupAction(groupId: string, action: 'retry-decrypt' | 'remove', body?: { archive_password?: string }):
   Promise<{ status: string }> {
   return requestJson<{ status: string }>(`/api/jobs/groups/${encodeURIComponent(groupId)}/${action}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: '{}'
+    body: JSON.stringify(body ?? {})
   });
 }
 

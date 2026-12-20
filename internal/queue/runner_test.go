@@ -581,8 +581,8 @@ func TestRunnerDecryptArchiveErrorMarksDecryptFailed(t *testing.T) {
 	if job.Status != StatusDecryptFail {
 		t.Fatalf("expected decrypt_failed, got %s", job.Status)
 	}
-	if job.ArchivePassword.Valid {
-		t.Fatalf("expected archive password to be cleared after decrypt failure")
+	if !job.ArchivePassword.Valid {
+		t.Fatalf("expected archive password to be kept after decrypt failure")
 	}
 	if !job.ErrorCode.Valid || job.ErrorCode.String != "archive_decrypt_failed" {
 		t.Fatalf("expected archive_decrypt_failed error code, got %+v", job.ErrorCode)
@@ -2233,7 +2233,7 @@ func TestRunnerDefersWebshareTooManyDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get job: %v", err)
 	}
-	if job.Status != StatusQueued || job.Attempts != 0 || job.ErrorCode.String != "slot_busy" {
+	if job.Status != StatusQueued || job.Attempts != 0 || job.ErrorCode.String != "too_many_downloads" {
 		t.Fatalf("unexpected job: status=%s attempts=%d code=%q", job.Status, job.Attempts, job.ErrorCode.String)
 	}
 	// Webshare jobs are not serialized, so each polls on its own: slower.
@@ -2303,5 +2303,61 @@ func TestRunnerClearsDeferralErrorWhenDownloadStarts(t *testing.T) {
 	}
 	if job.Status != StatusDownloading || job.Error.Valid || job.ErrorCode.Valid {
 		t.Fatalf("expected clean downloading job, got status=%s error=%v code=%v", job.Status, job.Error, job.ErrorCode)
+	}
+}
+
+func TestRunnerKeepsPasswordOnArchiveFailureAndRetryUsesIt(t *testing.T) {
+	store := newRunnerStore(t)
+	ctx := context.Background()
+	outDir := t.TempDir()
+	name := "show.rar"
+	if err := os.WriteFile(filepath.Join(outDir, name), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	id, err := store.CreateJob(ctx, &Job{URL: "https://example.com/show.rar", OutDir: outDir, Name: name, ArchivePassword: sqlNullString("pw"), MaxAttempts: 1})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := store.MarkCompleted(ctx, id); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	dec := &fakeArchiveDecryptor{err: errors.New("wrong password")}
+	runner := &Runner{Store: store, ArchiveDecryptor: dec, GetAutoDecrypt: func() bool { return true }}
+
+	if err := runner.dispatchCompletedDecrypt(ctx); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		j, e := store.GetJob(ctx, id)
+		return e == nil && j.Status == StatusDecryptFail
+	})
+	job, _ := store.GetJob(ctx, id)
+	if job.ArchivePassword.String != "pw" {
+		t.Fatalf("expected password kept after failure, got %q", job.ArchivePassword.String)
+	}
+
+	// New password via Retry reaches the decryptor.
+	svc := NewService(store, &serviceTestDownloader{}, []string{outDir})
+	if err := svc.Retry(ctx, id, "pw2"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	dec.mu.Lock()
+	dec.err = nil
+	dec.attempted = true
+	dec.mu.Unlock()
+	if err := runner.dispatchCompletedDecrypt(ctx); err != nil {
+		t.Fatalf("dispatch 2: %v", err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		j, e := store.GetJob(ctx, id)
+		return e == nil && j.Status == StatusCompleted
+	})
+	_, _, _, pw := dec.snapshot()
+	if pw != "pw2" {
+		t.Fatalf("decryptor saw %q, want pw2", pw)
+	}
+	job, _ = store.GetJob(ctx, id)
+	if job.ArchivePassword.Valid && job.ArchivePassword.String != "" {
+		t.Fatalf("expected password cleared on success, got %q", job.ArchivePassword.String)
 	}
 }

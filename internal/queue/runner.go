@@ -192,10 +192,10 @@ func (r *Runner) resolveAndStart(ctx context.Context, job *Job) error {
 func deferralFor(err error) (delay time.Duration, code, msg string, ok bool) {
 	switch {
 	case errors.Is(err, resolver.ErrSlotBusy):
-		return slotBusyDelay, "slot_busy", "free download slot busy", true
+		return slotBusyDelay, "slot_busy", "host still holds the free slot (about 2 min after a download ends, or another device on this network is downloading)", true
 	case errors.Is(err, resolver.ErrTooManyDownloads):
 		// Webshare jobs are not serialized, so each one polls on its own.
-		return tooManyDownloadsDelay, "slot_busy", "too many running downloads", true
+		return tooManyDownloadsDelay, "too_many_downloads", "Webshare account download limit reached", true
 	case errors.Is(err, resolver.ErrFreeTierClosed):
 		return freeTierClosedDelay, "free_tier_closed", "free downloads paused (peak hours)", true
 	}
@@ -362,7 +362,6 @@ func (r *Runner) queueDecryptFromStatus(ctx context.Context, job Job, st *downlo
 	if failMsg != "" {
 		_ = r.Store.AddEvent(ctx, job.ID, "error", failMsg)
 		_ = r.markPostprocessFailed(ctx, job.ID, failMsg, "postprocess_failed")
-		_ = r.Store.ClearArchivePassword(ctx, job.ID)
 		return true
 	}
 	if err := r.Store.MarkDecrypting(ctx, job.ID, bytesDone); err != nil {
@@ -406,7 +405,6 @@ func (r *Runner) dispatchCompletedDecrypt(ctx context.Context) error {
 		if failMsg != "" {
 			_ = r.Store.AddEvent(ctx, job.ID, "error", failMsg)
 			_ = r.markPostprocessFailed(ctx, job.ID, failMsg, "postprocess_failed")
-			_ = r.Store.ClearArchivePassword(ctx, job.ID)
 			continue
 		}
 		markedDecrypting := false
@@ -452,7 +450,6 @@ func (r *Runner) runDecrypt(ctx context.Context, task decryptTask) {
 			if markErr := r.markPostprocessFailed(ctx, task.jobID, "mega decrypt failed", "mega_decrypt_failed"); markErr != nil {
 				log.Printf("runner mark mega decrypt failed error for job %d: %v", task.jobID, markErr)
 			}
-			_ = r.Store.ClearArchivePassword(ctx, task.jobID)
 			return
 		}
 		if attempted {
@@ -476,7 +473,6 @@ func (r *Runner) runDecrypt(ctx context.Context, task decryptTask) {
 				if markErr := r.markPostprocessFailed(ctx, task.jobID, archiveFailureSummary(err), "archive_decrypt_failed"); markErr != nil {
 					log.Printf("runner mark archive decrypt failed error for job %d: %v", task.jobID, markErr)
 				}
-				_ = r.Store.ClearArchivePassword(ctx, task.jobID)
 				return
 			}
 			if attempted {

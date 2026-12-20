@@ -10,6 +10,7 @@
   import AddJobsModal from '#lib/components/AddJobsModal.svelte';
   import LogsModal from '#lib/components/LogsModal.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import RetryExtractModal from '#lib/components/RetryExtractModal.svelte';
   import SettingsModal from '#lib/components/SettingsModal.svelte';
   import FolderBrowser from '#lib/components/FolderBrowser.svelte';
   import SeriesSection from '#lib/components/SeriesSection.svelte';
@@ -36,6 +37,10 @@
   let sortKey = 'id';
   let sortDir = 'desc';
   let confirmOpen = false;
+  let retryTarget = null;
+  let retryPassword = '';
+  let retryBusy = false;
+  let retryError = '';
   let confirmOptions = { title: '', message: '', confirmLabel: 'Confirm' };
   // Set for confirms that run their own async work (clear); otherwise confirm resolves the request.
   let confirmRun = null;
@@ -281,6 +286,48 @@
       await refresh();
     } catch (err) {
       actionError = errMsg(err);
+    }
+  }
+
+  function openRetryExtract(target) {
+    retryTarget = target;
+    retryPassword = '';
+    retryError = '';
+  }
+
+  function resetRetryExtract() {
+    retryTarget = null;
+    retryPassword = '';
+    retryError = '';
+  }
+
+  // Closing mid-request would let its result land in the next opened dialog.
+  function closeRetryExtract() {
+    if (retryBusy) {
+      return;
+    }
+    resetRetryExtract();
+  }
+
+  async function submitRetryExtract() {
+    if (!retryTarget || retryBusy) {
+      return;
+    }
+    retryBusy = true;
+    retryError = '';
+    const body = retryPassword.trim() ? { archive_password: retryPassword } : undefined;
+    try {
+      if (retryTarget.groupId) {
+        await postGroupAction(retryTarget.groupId, 'retry-decrypt', body);
+      } else {
+        await postAction(retryTarget.jobId, 'retry', body);
+      }
+      resetRetryExtract();
+      await refresh();
+    } catch (err) {
+      retryError = errMsg(err);
+    } finally {
+      retryBusy = false;
     }
   }
 
@@ -584,7 +631,7 @@
   $: logsCurrentJob = logsJob ? (jobs.find((job) => job.id === logsJob.id) ?? logsJob) : null;
   $: logsSubtitle = logsCurrentJob ? `Job #${logsCurrentJob.id} · ${displayStatus(logsCurrentJob)} · ${localTimeZone()}` : '';
 
-  $: pageModalOpen = showAdd || showBrowser || showLogs || showSettings || confirmOpen || watcherModalOpen;
+  $: pageModalOpen = showAdd || showBrowser || showLogs || showSettings || confirmOpen || retryTarget !== null || watcherModalOpen;
   $: syncBodyScrollLock(pageModalOpen);
 
   onMount(() => {
@@ -674,6 +721,7 @@
         onOpenLogs={openLogs}
         onJobAction={handleAction}
         onGroupAction={handleGroupAction}
+        onRetryExtract={openRetryExtract}
       />
   </div>
   <div id="automations-panel" role="tabpanel" aria-labelledby="automations-tab" hidden={activeTab !== 'automations'}>
@@ -728,6 +776,15 @@
   error={confirmError}
   onConfirm={handleConfirm}
   onClose={closeConfirm}
+/>
+
+<RetryExtractModal
+  show={retryTarget !== null}
+  bind:password={retryPassword}
+  busy={retryBusy}
+  error={retryError}
+  onSubmit={submitRetryExtract}
+  onClose={closeRetryExtract}
 />
 
 <SettingsModal

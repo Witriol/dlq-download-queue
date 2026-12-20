@@ -516,6 +516,14 @@ UPDATE jobs SET archive_password = NULL, updated_at = ? WHERE id = ?
 	return err
 }
 
+func (s *Store) SetArchivePassword(ctx context.Context, id int64, password string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET archive_password = ?, updated_at = ? WHERE id = ?
+`, password, now, id)
+	return err
+}
+
 func (s *Store) MarkFailed(ctx context.Context, id int64, code, msg string, nextRetry time.Time) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	var retryStr any = nil

@@ -369,7 +369,7 @@ func TestServiceRetryDecryptFailedQueuesDecryptOnly(t *testing.T) {
 	dl := &serviceTestDownloader{}
 	svc := NewService(store, dl, []string{"/data"})
 
-	if err := svc.Retry(ctx, id); err != nil {
+	if err := svc.Retry(ctx, id, ""); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 
@@ -430,7 +430,7 @@ func TestServiceRetryResetsAttemptsForFailedJob(t *testing.T) {
 
 	dl := &serviceTestDownloader{}
 	svc := NewService(store, dl, []string{"/data"})
-	if err := svc.Retry(ctx, id); err != nil {
+	if err := svc.Retry(ctx, id, ""); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 
@@ -497,7 +497,7 @@ func TestServiceRetryDecryptGroupQueuesDecryptFailedParts(t *testing.T) {
 		t.Fatalf("expected archive group id to be present")
 	}
 
-	if err := svc.RetryDecryptGroup(ctx, groupID); err != nil {
+	if err := svc.RetryDecryptGroup(ctx, groupID, ""); err != nil {
 		t.Fatalf("retry decrypt group: %v", err)
 	}
 	part1, err := store.GetJob(ctx, part1ID)
@@ -575,7 +575,7 @@ func TestServiceRetryDecryptGroupBlockedByFailedDownload(t *testing.T) {
 		t.Fatalf("expected archive group id to be present")
 	}
 
-	err = svc.RetryDecryptGroup(ctx, groupID)
+	err = svc.RetryDecryptGroup(ctx, groupID, "")
 	if err == nil || !strings.Contains(err.Error(), "failed downloads") {
 		t.Fatalf("expected failed download blocker error, got %v", err)
 	}
@@ -712,7 +712,7 @@ func TestServiceRetryDecryptGroupIgnoresSupersededFailedPart(t *testing.T) {
 		t.Fatalf("expected superseded old part2 to be ungrouped, got %q", oldPart2Group)
 	}
 
-	if err := svc.RetryDecryptGroup(ctx, groupID); err != nil {
+	if err := svc.RetryDecryptGroup(ctx, groupID, ""); err != nil {
 		t.Fatalf("retry decrypt group: %v", err)
 	}
 	part1, err := store.GetJob(ctx, part1ID)
@@ -920,5 +920,72 @@ func TestServiceListJobsGroupsMultipartByURLFilenameHint(t *testing.T) {
 	}
 	if part1.ArchiveGroupID == "" || part2.ArchiveGroupID == "" || part1.ArchiveGroupID != part2.ArchiveGroupID {
 		t.Fatalf("expected same non-empty archive_group_id, got part1=%q part2=%q", part1.ArchiveGroupID, part2.ArchiveGroupID)
+	}
+}
+
+func TestServiceRetryDecryptFailedSetsPassword(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	id, err := store.CreateJob(ctx, &Job{URL: "https://example.com/a.zip", OutDir: "/data", Name: "a.zip", ArchivePassword: sqlNullString("old"), MaxAttempts: 1})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if err := store.MarkDecryptFailed(ctx, id, "bad"); err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	svc := NewService(store, &serviceTestDownloader{}, []string{"/data"})
+
+	if err := svc.Retry(ctx, id, "  "); err != nil {
+		t.Fatalf("retry blank: %v", err)
+	}
+	job, _ := store.GetJob(ctx, id)
+	if job.ArchivePassword.String != "old" {
+		t.Fatalf("blank password must keep stored one, got %q", job.ArchivePassword.String)
+	}
+
+	if err := store.MarkDecryptFailed(ctx, id, "bad"); err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	if err := svc.Retry(ctx, id, "new"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	job, _ = store.GetJob(ctx, id)
+	if job.ArchivePassword.String != "new" || job.Status != StatusDecrypting {
+		t.Fatalf("expected new password and decrypting, got %q %s", job.ArchivePassword.String, job.Status)
+	}
+}
+
+func TestServiceRetryDecryptGroupSetsPasswordOnFailedParts(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	var ids []int64
+	for _, name := range []string{"show.part1.rar", "show.part2.rar"} {
+		id, err := store.CreateJob(ctx, &Job{URL: "https://example.com/" + name, OutDir: "/data", Name: name, ArchivePassword: sqlNullString("old"), MaxAttempts: 1})
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := store.MarkPostprocessFailed(ctx, id, "bad", "archive_decrypt_failed"); err != nil {
+			t.Fatalf("mark: %v", err)
+		}
+		ids = append(ids, id)
+	}
+	svc := NewService(store, &serviceTestDownloader{}, []string{"/data"})
+	views, err := svc.ListJobs(ctx, "", false)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	groupID := views[0].ArchiveGroupID
+	if groupID == "" {
+		t.Fatalf("expected group id")
+	}
+
+	if err := svc.RetryDecryptGroup(ctx, groupID, "new"); err != nil {
+		t.Fatalf("retry group: %v", err)
+	}
+	for _, id := range ids {
+		job, _ := store.GetJob(ctx, id)
+		if job.ArchivePassword.String != "new" || job.Status != StatusDecrypting {
+			t.Fatalf("job %d: password %q status %s", id, job.ArchivePassword.String, job.Status)
+		}
 	}
 }

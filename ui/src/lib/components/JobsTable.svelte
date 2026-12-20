@@ -23,6 +23,7 @@
   export let onOpenLogs = () => {};
   export let onJobAction = () => {};
   export let onGroupAction = () => {};
+  export let onRetryExtract = () => {};
   export let requestConfirm = async () => true;
 
   let showFilters = false;
@@ -50,6 +51,17 @@
     }
 
     return dir === 'asc' ? 'ascending' : 'descending';
+  }
+
+  function waitingTitle(job) {
+    if (!waitingReason(job)) {
+      return undefined;
+    }
+    const next = job.next_retry_at ? new Date(job.next_retry_at) : null;
+    const time = next && !Number.isNaN(next.getTime())
+      ? next.toLocaleTimeString('cs-CZ', { hour: '2-digit', minute: '2-digit' })
+      : '';
+    return [job.error, time && `next check ${time}`].filter(Boolean).join(' · ') || undefined;
   }
 
   async function removeGroup(groupId, label) {
@@ -326,7 +338,7 @@
                         title={row.summary.canRetryDecrypt ? 'Retry decrypt (group)' : row.summary.decryptDisabledReason}
                         aria-label={`Retry decrypt group ${row.summary.label}`}
                         disabled={!row.summary.canRetryDecrypt}
-                        on:click={() => onGroupAction(row.groupId, 'retry-decrypt')}
+                        on:click={() => onRetryExtract({ groupId: row.groupId })}
                       >
                         <svg viewBox="0 0 24 24" aria-hidden="true">
                           <path d="M17.7 6.3A8 8 0 1 0 20 12h-2a6 6 0 1 1-1.8-4.3L13 11h8V3z" />
@@ -362,7 +374,7 @@
                 <td class="cell-id" data-label="ID">{job.id}</td>
                 <td class="cell-status" data-label="Status">
                   <span class="status" data-status={job.status}>{displayStatus(job)}</span>
-                  {#if job.status !== 'downloading'}<small class="status-changed-at">{waitingReason(job) || formatDateTime(job.status_changed_at)}</small>{/if}
+                  {#if job.status !== 'downloading'}<small class="status-changed-at" title={waitingTitle(job)}>{waitingReason(job) || formatDateTime(job.status_changed_at)}</small>{/if}
                 </td>
                 <td class="cell-name" data-label="Name">{fileName(job)}</td>
                 <td class="cell-progress" data-label="Progress">
@@ -446,7 +458,7 @@
                         type="button"
                         title="Retry"
                         aria-label={`Retry job ${job.id}`}
-                        on:click={() => onJobAction(job.id, 'retry')}
+                        on:click={() => (job.status === 'decrypt_failed' ? onRetryExtract({ jobId: job.id }) : onJobAction(job.id, 'retry'))}
                       >
                         <svg viewBox="0 0 24 24" aria-hidden="true">
                           <path d="M17.7 6.3A8 8 0 1 0 20 12h-2a6 6 0 1 1-1.8-4.3L13 11h8V3z" />

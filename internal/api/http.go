@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -29,8 +30,8 @@ type Queue interface {
 	ListJobs(ctx context.Context, status string, includeDeleted bool) ([]JobView, error)
 	GetJob(ctx context.Context, id int64) (*JobView, error)
 	ListEvents(ctx context.Context, id int64, limit int) ([]string, error)
-	Retry(ctx context.Context, id int64) error
-	RetryDecryptGroup(ctx context.Context, groupID string) error
+	Retry(ctx context.Context, id int64, archivePassword string) error
+	RetryDecryptGroup(ctx context.Context, groupID, archivePassword string) error
 	Remove(ctx context.Context, id int64) error
 	RemoveGroup(ctx context.Context, groupID string) error
 	Clear(ctx context.Context) error
@@ -224,11 +225,15 @@ func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if err := s.Queue.Retry(r.Context(), id); err != nil {
+		password, ok := decodeRetryPassword(w, r)
+		if !ok {
+			return
+		}
+		if err := s.Queue.Retry(r.Context(), id, password); err != nil {
 			writeQueueErr(w, err)
 			return
 		}
-		log.Printf("action=retry id=%d", id)
+		log.Printf("action=retry id=%d archive_password_set=%t", id, strings.TrimSpace(password) != "")
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	case "remove":
 		if r.Method != http.MethodPost {
@@ -300,11 +305,15 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 
 	switch action {
 	case "retry-decrypt":
-		if err := s.Queue.RetryDecryptGroup(r.Context(), groupID); err != nil {
+		password, ok := decodeRetryPassword(w, r)
+		if !ok {
+			return
+		}
+		if err := s.Queue.RetryDecryptGroup(r.Context(), groupID, password); err != nil {
 			writeQueueErr(w, err)
 			return
 		}
-		log.Printf("action=retry-decrypt-group group=%q", groupID)
+		log.Printf("action=retry-decrypt-group group=%q archive_password_set=%t", groupID, strings.TrimSpace(password) != "")
 	case "remove":
 		if err := s.Queue.RemoveGroup(r.Context(), groupID); err != nil {
 			writeQueueErr(w, err)
@@ -658,4 +667,25 @@ func withRequestLimit(next http.Handler, limit int64) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+type retryRequest struct {
+	ArchivePassword string `json:"archive_password"`
+}
+
+// decodeRetryPassword reads the optional retry body; empty body and {} mean
+// "keep the stored password". On a bad body it writes the error and returns false.
+func decodeRetryPassword(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var req retryRequest
+	err := json.NewDecoder(r.Body).Decode(&req)
+	if err == nil || errors.Is(err, io.EOF) {
+		return req.ArchivePassword, true
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeErr(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"))
+		return "", false
+	}
+	writeErr(w, http.StatusBadRequest, err)
+	return "", false
 }

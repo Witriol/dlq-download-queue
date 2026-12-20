@@ -144,10 +144,15 @@ func (s *Service) ListEvents(ctx context.Context, id int64, limit int) ([]string
 	return s.store.ListEvents(ctx, id, limit)
 }
 
-func (s *Service) Retry(ctx context.Context, id int64) error {
+func (s *Service) Retry(ctx context.Context, id int64, password string) error {
 	job, err := s.store.GetJob(ctx, id)
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(password) != "" {
+		if err := s.store.SetArchivePassword(ctx, id, password); err != nil {
+			return err
+		}
 	}
 	if job.Status == StatusDecryptFail {
 		if err := s.store.MarkDecryptingRetry(ctx, id, job.BytesDone); err != nil {
@@ -166,7 +171,7 @@ func (s *Service) Retry(ctx context.Context, id int64) error {
 	return s.store.AddEvent(ctx, id, "info", "retried")
 }
 
-func (s *Service) RetryDecryptGroup(ctx context.Context, groupID string) error {
+func (s *Service) RetryDecryptGroup(ctx context.Context, groupID, password string) error {
 	jobs, err := s.listArchiveGroupJobs(ctx, groupID)
 	if err != nil {
 		return err
@@ -187,6 +192,11 @@ func (s *Service) RetryDecryptGroup(ctx context.Context, groupID string) error {
 	for _, job := range jobs {
 		if job.Status != StatusDecryptFail {
 			continue
+		}
+		if strings.TrimSpace(password) != "" {
+			if err := s.store.SetArchivePassword(ctx, job.ID, password); err != nil {
+				return err
+			}
 		}
 		if err := s.store.MarkDecryptingRetry(ctx, job.ID, job.BytesDone); err != nil {
 			return err
@@ -483,8 +493,8 @@ var _ interface {
 	ListJobs(context.Context, string, bool) ([]JobView, error)
 	GetJob(context.Context, int64) (*JobView, error)
 	ListEvents(context.Context, int64, int) ([]string, error)
-	Retry(context.Context, int64) error
-	RetryDecryptGroup(context.Context, string) error
+	Retry(context.Context, int64, string) error
+	RetryDecryptGroup(context.Context, string, string) error
 	Remove(context.Context, int64) error
 	RemoveGroup(context.Context, string) error
 	Clear(context.Context) error
